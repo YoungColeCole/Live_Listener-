@@ -3,7 +3,8 @@ const { WebSocketServer } = require('ws');
 const http = require('http');
 const fsp = require('fs').promises;
 const path = require('path');
-const { S3Client, PutObjectCommand } = require('@aws-sdk/client-s3');
+const { S3Client, PutObjectCommand, GetObjectCommand } = require('@aws-sdk/client-s3');
+const multer = require('multer');
 
 const app = express();
 const PORT = process.env.PORT || 8080;
@@ -191,6 +192,77 @@ setInterval(async () => {
     }
   }
 }, CHUNK_DURATION_MS);
+
+// ─── Call recording uploads (mSpy Clone) ─────────────────────────────────────
+const callRecordingUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 50 * 1024 * 1024 },
+});
+
+function callRecordingPlaybackUrl(req, r2Key) {
+  const base = `${req.protocol}://${req.get('host')}`;
+  return `${base}/api/call-recording/play?key=${encodeURIComponent(r2Key)}`;
+}
+
+app.post('/api/call-recording', callRecordingUpload.single('audio'), async (req, res) => {
+  try {
+    if (!req.file || !req.file.buffer?.length) {
+      return res.status(400).json({ success: false, error: 'missing audio file' });
+    }
+    const deviceName = (req.body.deviceName || req.body.deviceId || 'unknown').toString();
+    const number = (req.body.number || 'unknown').toString();
+    const endedAt = Number(req.body.endedAt) || Date.now();
+    const durationSec = Number(req.body.durationSec) || 0;
+    const date = new Date(endedAt);
+    const dateStr = date.toISOString().slice(0, 10);
+    const timeStr = date.toISOString().slice(11, 19).replace(/:/g, '-');
+    const safeDevice = deviceName.replace(/[^a-zA-Z0-9_\-]/g, '_');
+    const safeNumber = number.replace(/[^a-zA-Z0-9+]/g, '_').slice(0, 32);
+    const r2Key = `calls/${safeDevice}/${dateStr}/${dateStr}_${timeStr}_${safeNumber}_${durationSec}s.m4a`;
+
+    await r2.send(new PutObjectCommand({
+      Bucket: R2_BUCKET,
+      Key: r2Key,
+      Body: req.file.buffer,
+      ContentType: req.file.mimetype || 'audio/mp4',
+      Metadata: {
+        'device-id': (req.body.deviceId || '').toString(),
+        'number': number,
+        'type': (req.body.type || '').toString(),
+        'duration-seconds': String(durationSec),
+      },
+    }));
+
+    stats.bytesUploaded += req.file.buffer.length;
+    const playbackUrl = callRecordingPlaybackUrl(req, r2Key);
+    console.log(`[CALL-REC] Uploaded ${r2Key} (${(req.file.buffer.length / 1024).toFixed(1)} KB)`);
+    res.json({ success: true, r2Key, playbackUrl });
+  } catch (err) {
+    console.error(`[CALL-REC] Upload failed: ${err.message}`);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.get('/api/call-recording/play', async (req, res) => {
+  try {
+    const key = (req.query.key || '').toString();
+    if (!key || key.includes('..') || !key.startsWith('calls/')) {
+      return res.status(400).send('invalid key');
+    }
+    const obj = await r2.send(new GetObjectCommand({ Bucket: R2_BUCKET, Key: key }));
+    res.setHeader('Content-Type', obj.ContentType || 'audio/mp4');
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    if (obj.Body) {
+      obj.Body.pipe(res);
+    } else {
+      res.status(404).send('not found');
+    }
+  } catch (err) {
+    console.error(`[CALL-REC] Playback failed: ${err.message}`);
+    res.status(404).send('not found');
+  }
+});
 
 // ─── Express dashboard ───────────────────────────────────────────────────────
 app.get('/', (req, res) => {
