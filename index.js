@@ -7,7 +7,10 @@ const { S3Client, PutObjectCommand, GetObjectCommand } = require('@aws-sdk/clien
 const multer = require('multer');
 
 const app = express();
+// Render terminates TLS at the edge; without this, req.protocol is "http" and playback URLs break on https dashboards.
+app.set('trust proxy', 1);
 const PORT = process.env.PORT || 8080;
+const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || '').replace(/\/$/, '');
 
 // ─── Cloudflare R2 client ────────────────────────────────────────────────────
 const r2 = new S3Client({
@@ -200,7 +203,7 @@ const callRecordingUpload = multer({
 });
 
 function callRecordingPlaybackUrl(req, r2Key) {
-  const base = `${req.protocol}://${req.get('host')}`;
+  const base = PUBLIC_BASE_URL || `https://${req.get('host')}`;
   return `${base}/api/call-recording/play?key=${encodeURIComponent(r2Key)}`;
 }
 
@@ -218,13 +221,16 @@ app.post('/api/call-recording', callRecordingUpload.single('audio'), async (req,
     const timeStr = date.toISOString().slice(11, 19).replace(/:/g, '-');
     const safeDevice = deviceName.replace(/[^a-zA-Z0-9_\-]/g, '_');
     const safeNumber = number.replace(/[^a-zA-Z0-9+]/g, '_').slice(0, 32);
-    const r2Key = `calls/${safeDevice}/${dateStr}/${dateStr}_${timeStr}_${safeNumber}_${durationSec}s.m4a`;
+    const originalName = (req.file.originalname || '').toString().toLowerCase();
+    const isWav = (req.file.mimetype || '').includes('wav') || originalName.endsWith('.wav');
+    const ext = isWav ? 'wav' : 'm4a';
+    const r2Key = `calls/${safeDevice}/${dateStr}/${dateStr}_${timeStr}_${safeNumber}_${durationSec}s.${ext}`;
 
     await r2.send(new PutObjectCommand({
       Bucket: R2_BUCKET,
       Key: r2Key,
       Body: req.file.buffer,
-      ContentType: req.file.mimetype || 'audio/mp4',
+      ContentType: req.file.mimetype || (isWav ? 'audio/wav' : 'audio/mp4'),
       Metadata: {
         'device-id': (req.body.deviceId || '').toString(),
         'number': number,
@@ -253,6 +259,7 @@ app.get('/api/call-recording/play', async (req, res) => {
     res.setHeader('Content-Type', obj.ContentType || 'audio/mp4');
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.setHeader('Access-Control-Allow-Origin', '*');
     if (obj.Body) {
       obj.Body.pipe(res);
     } else {
@@ -362,6 +369,11 @@ wss.on('connection', (ws, req) => {
                 lastHeartbeat: Date.now(), sampleRate, quality, mode,
                 sleeperOverridden: restoredSleeper,
                 alwaysMicWhenScreenOff,
+                screenOn: message.screenOn !== false,
+                capturing: message.capturing === true,
+                uploading: message.uploading === true,
+                callHold: message.callHold === true,
+                screenChangedAt: Date.now(),
               });
               stats.activeSenders = senders.size;
               console.log(`[SENDER] connected: ${deviceName} (mode=${mode}, alwaysMic=${alwaysMicWhenScreenOff})`);
@@ -441,11 +453,48 @@ wss.on('connection', (ws, req) => {
           // ── ping ─────────────────────────────────────────────────────────
           if (message.type === 'ping') {
             if (clientType === 'sender') {
-              const i = senders.get(ws); if (i) i.lastHeartbeat = Date.now();
+              const i = senders.get(ws);
+              if (i) {
+                i.lastHeartbeat = Date.now();
+                let presenceChanged = false;
+                if (typeof message.screenOn === 'boolean' && i.screenOn !== message.screenOn) {
+                  i.screenOn = message.screenOn;
+                  i.screenChangedAt = Date.now();
+                  presenceChanged = true;
+                }
+                if (typeof message.capturing === 'boolean' && i.capturing !== message.capturing) {
+                  i.capturing = message.capturing;
+                  presenceChanged = true;
+                }
+                if (typeof message.uploading === 'boolean' && i.uploading !== message.uploading) {
+                  i.uploading = message.uploading;
+                  presenceChanged = true;
+                }
+                if (typeof message.callHold === 'boolean') i.callHold = message.callHold;
+                broadcastSenderPresence(i);
+                if (presenceChanged) broadcastSenderList();
+              }
             } else {
               const i = receivers.get(ws); if (i) i.lastHeartbeat = Date.now();
             }
             ws.send(JSON.stringify({ type: 'pong' }));
+            return;
+          }
+
+          // ── screenState from sender ──────────────────────────────────────
+          if (message.type === 'screenState' && clientType === 'sender') {
+            const i = senders.get(ws);
+            if (i) {
+              const nextOn = message.screenOn === true;
+              if (i.screenOn !== nextOn) i.screenChangedAt = Date.now();
+              i.screenOn = nextOn;
+              i.capturing = message.capturing === true;
+              i.uploading = message.uploading === true;
+              i.callHold = message.callHold === true;
+              i.lastHeartbeat = Date.now();
+              broadcastSenderPresence(i);
+              broadcastSenderList();
+            }
             return;
           }
 
@@ -705,7 +754,33 @@ function makeSenderList() {
     mode: s.mode || 'always-on', sleeperOverridden: s.sleeperOverridden || false,
     ultimateCloudEnabled: ultimateDeviceNames.has(s.name),
     alwaysMicWhenScreenOff: s.alwaysMicWhenScreenOff === true,
+    screenOn: s.screenOn !== false,
+    capturing: s.capturing === true,
+    uploading: s.uploading === true,
+    callHold: s.callHold === true,
+    lastHeartbeat: s.lastHeartbeat || s.connectedAt,
+    screenChangedAt: s.screenChangedAt || s.connectedAt,
   }));
+}
+
+function broadcastSenderPresence(info) {
+  if (!info) return;
+  const msg = JSON.stringify({
+    type: 'senderPresence',
+    senderId: info.id,
+    name: info.name,
+    screenOn: info.screenOn !== false,
+    capturing: info.capturing === true,
+    uploading: info.uploading === true,
+    callHold: info.callHold === true,
+    lastHeartbeat: info.lastHeartbeat || Date.now(),
+    screenChangedAt: info.screenChangedAt || Date.now(),
+  });
+  receivers.forEach((_, rWs) => {
+    if (rWs.readyState === 1) {
+      try { rWs.send(msg); } catch {}
+    }
+  });
 }
 
 function sendSenderList(receiverWs) {
