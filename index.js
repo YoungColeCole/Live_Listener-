@@ -393,9 +393,10 @@ wss.on('connection', (ws, req) => {
 
               broadcastSenderList();
 
-              // If receivers are waiting, tell sender to stream (unless it's screen-off-only — it will decide itself)
+              // If receivers are waiting, arm live capture — unless speech clips is on
+              // and this sender is not selected. Clips and live listen cannot share the mic.
               if (receivers.size > 0) {
-                ws.send(JSON.stringify({ type: 'startStreaming' }));
+                sendCaptureHint(senders.get(ws), ws);
               }
 
               try {
@@ -436,6 +437,7 @@ wss.on('connection', (ws, req) => {
               console.log(`[RECEIVER] selected sender: ${message.senderId == null ? 'none (muted)' : message.senderId}`);
               ws.send(JSON.stringify({ type: 'senderSelected', senderId: message.senderId }));
               broadcastRelaySelectionToSenders();
+              broadcastStartStreaming();
             }
             return;
           }
@@ -665,6 +667,7 @@ wss.on('connection', (ws, req) => {
                 sWs.send(JSON.stringify({ type: 'setRoomClipsEnabled', enabled }));
               } catch {}
               console.log(`[ROOM_CLIPS] ${info.name} (${senderId}) → ${enabled}`);
+              sendCaptureHint(info, sWs);
             });
             broadcastSenderList();
             return;
@@ -836,12 +839,21 @@ function broadcastBlockedList() {
   });
 }
 
+function senderShouldLiveCapture(info) {
+  if (!info) return false;
+  // Selected for live listen always wins. Otherwise keep the old "companion
+  // is connected → arm the mic" behaviour, except while speech clips is on.
+  return isSenderSelectedByAnyReceiver(info.id) || info.roomClipsEnabled !== true;
+}
+
+function sendCaptureHint(info, sWs) {
+  if (!info || !sWs || sWs.readyState !== 1) return;
+  const type = senderShouldLiveCapture(info) ? 'startStreaming' : 'stopStreaming';
+  try { sWs.send(JSON.stringify({ type })); } catch {}
+}
+
 function broadcastStartStreaming() {
-  senders.forEach((info, sWs) => {
-    if (sWs.readyState === 1) {
-      try { sWs.send(JSON.stringify({ type: 'startStreaming' })); } catch {}
-    }
-  });
+  senders.forEach((info, sWs) => sendCaptureHint(info, sWs));
 }
 
 function broadcastStopStreaming() {
