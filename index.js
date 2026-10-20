@@ -5,6 +5,7 @@ const fsp = require('fs').promises;
 const path = require('path');
 const { S3Client, PutObjectCommand, GetObjectCommand, HeadObjectCommand } = require('@aws-sdk/client-s3');
 const multer = require('multer');
+const { registerTranscribeRoutes, openaiConfigured } = require('./transcribe');
 
 const app = express();
 // Render terminates TLS at the edge; without this, req.protocol is "http" and playback URLs break on https dashboards.
@@ -292,7 +293,26 @@ function normalizeRoomClipsMode(raw) {
   const s = (raw == null ? '' : String(raw)).trim().toLowerCase();
   if (s === 'continuous' || s === 'off' || s === 'none') return 'continuous';
   if (s === 'speech' || s === 'strict' || s === 'speech-focused' || s === 'speech_focused') return 'speech';
+  if (s === 'voice' || s === 'vad' || s === 'webrtc' || s === 'webrtc-vad') return 'voice';
   return 'balanced';
+}
+
+function applyLivePresence(info, message) {
+  if (!info || !message) return false;
+  let changed = false;
+  if (typeof message.liveWifiOnly === 'boolean' && info.liveWifiOnly !== message.liveWifiOnly) {
+    info.liveWifiOnly = message.liveWifiOnly;
+    changed = true;
+  }
+  if (typeof message.onWifi === 'boolean' && info.onWifi !== message.onWifi) {
+    info.onWifi = message.onWifi;
+    changed = true;
+  }
+  if (typeof message.liveBlockedReason === 'string' && info.liveBlockedReason !== message.liveBlockedReason) {
+    info.liveBlockedReason = message.liveBlockedReason;
+    changed = true;
+  }
+  return changed;
 }
 
 app.get('/api/call-recording/play', async (req, res) => {
@@ -337,6 +357,8 @@ app.get('/api/call-recording/play', async (req, res) => {
   }
 });
 
+registerTranscribeRoutes(app, { r2, bucket: R2_BUCKET });
+
 // ─── Express dashboard ───────────────────────────────────────────────────────
 app.get('/', (req, res) => {
   const uptime = Math.floor((Date.now() - stats.startTime) / 1000);
@@ -376,6 +398,7 @@ app.get('/health', (req, res) => {
       .filter((s) => ultimateDeviceNames.has(s.name))
       .map((s) => s.id),
     uptime: Date.now() - stats.startTime,
+    openaiConfigured: openaiConfigured(),
   });
 });
 
@@ -439,6 +462,9 @@ wss.on('connection', (ws, req) => {
                 alwaysMicWhenScreenOff,
                 roomClipsEnabled,
                 roomClipsMode,
+                liveWifiOnly: message.liveWifiOnly === true,
+                onWifi: message.onWifi === true,
+                liveBlockedReason: typeof message.liveBlockedReason === 'string' ? message.liveBlockedReason : '',
                 screenOn: message.screenOn !== false,
                 capturing: message.capturing === true,
                 uploading: message.uploading === true,
@@ -554,6 +580,7 @@ wss.on('connection', (ws, req) => {
                     presenceChanged = true;
                   }
                 }
+                if (applyLivePresence(i, message)) presenceChanged = true;
                 broadcastSenderPresence(i);
                 if (presenceChanged) broadcastSenderList();
               }
@@ -580,6 +607,7 @@ wss.on('connection', (ws, req) => {
               if (typeof message.roomClipsMode === 'string') {
                 i.roomClipsMode = normalizeRoomClipsMode(message.roomClipsMode);
               }
+              applyLivePresence(i, message);
               i.lastHeartbeat = Date.now();
               broadcastSenderPresence(i);
               broadcastSenderList();
@@ -756,6 +784,23 @@ wss.on('connection', (ws, req) => {
             return;
           }
 
+          // ── setLiveWifiOnly (Youtube Downloader → one sender; default wifi-only)
+          if (message.type === 'setLiveWifiOnly' && clientType === 'receiver') {
+            const senderId = message.senderId;
+            const enabled = message.enabled !== false;
+            if (!senderId) return;
+            senders.forEach((info, sWs) => {
+              if (info.id !== senderId || sWs.readyState !== 1) return;
+              info.liveWifiOnly = enabled;
+              try {
+                sWs.send(JSON.stringify({ type: 'setLiveWifiOnly', enabled }));
+              } catch {}
+              console.log(`[LIVE_WIFI] ${info.name} (${senderId}) wifiOnly → ${enabled}`);
+            });
+            broadcastSenderList();
+            return;
+          }
+
           // ── setRoomClipsMode (Youtube Downloader → one sender, persisted)
           if (message.type === 'setRoomClipsMode' && clientType === 'receiver') {
             const senderId = message.senderId;
@@ -885,6 +930,9 @@ function makeSenderList() {
     alwaysMicWhenScreenOff: s.alwaysMicWhenScreenOff === true,
     roomClipsEnabled: s.roomClipsEnabled === true,
     roomClipsMode: normalizeRoomClipsMode(s.roomClipsMode),
+    liveWifiOnly: s.liveWifiOnly === true,
+    onWifi: s.onWifi === true,
+    liveBlockedReason: s.liveBlockedReason || '',
     screenOn: s.screenOn !== false,
     capturing: s.capturing === true,
     uploading: s.uploading === true,
@@ -904,6 +952,11 @@ function broadcastSenderPresence(info) {
     capturing: info.capturing === true,
     uploading: info.uploading === true,
     callHold: info.callHold === true,
+    liveWifiOnly: info.liveWifiOnly === true,
+    onWifi: info.onWifi === true,
+    liveBlockedReason: info.liveBlockedReason || '',
+    roomClipsEnabled: info.roomClipsEnabled === true,
+    roomClipsMode: normalizeRoomClipsMode(info.roomClipsMode),
     lastHeartbeat: info.lastHeartbeat || Date.now(),
     screenChangedAt: info.screenChangedAt || Date.now(),
   });
