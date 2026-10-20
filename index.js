@@ -3,12 +3,21 @@ const { WebSocketServer } = require('ws');
 const http = require('http');
 const fsp = require('fs').promises;
 const path = require('path');
-const { S3Client, PutObjectCommand, GetObjectCommand } = require('@aws-sdk/client-s3');
+const { S3Client, PutObjectCommand, GetObjectCommand, HeadObjectCommand } = require('@aws-sdk/client-s3');
 const multer = require('multer');
 
 const app = express();
 // Render terminates TLS at the edge; without this, req.protocol is "http" and playback URLs break on https dashboards.
 app.set('trust proxy', 1);
+app.use(express.json({ limit: '32kb' }));
+app.use((req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range');
+  res.setHeader('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Range, Content-Length, Content-Type');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
 const PORT = process.env.PORT || 8080;
 const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || '').replace(/\/$/, '');
 
@@ -249,22 +258,79 @@ app.post('/api/call-recording', callRecordingUpload.single('audio'), async (req,
   }
 });
 
+function parseByteRange(header, size) {
+  if (!header || typeof header !== 'string' || !Number.isFinite(size) || size <= 0) return null;
+  const m = header.trim().match(/^bytes=(\d*)-(\d*)$/i);
+  if (!m) return null;
+  let start = m[1] === '' ? null : Number(m[1]);
+  let end = m[2] === '' ? null : Number(m[2]);
+  if (start == null && end == null) return null;
+  if (start == null) {
+    const n = end;
+    if (!Number.isFinite(n) || n <= 0) return null;
+    start = Math.max(0, size - n);
+    end = size - 1;
+  } else {
+    if (!Number.isFinite(start) || start < 0 || start >= size) return null;
+    if (end == null || !Number.isFinite(end)) end = size - 1;
+    else end = Math.min(end, size - 1);
+    if (end < start) return null;
+  }
+  return { start, end };
+}
+
+function roomClipContentType(key, reported) {
+  if (reported && reported !== 'application/octet-stream') return reported;
+  const lower = (key || '').toLowerCase();
+  if (lower.endsWith('.wav')) return 'audio/wav';
+  if (lower.endsWith('.mp3')) return 'audio/mpeg';
+  if (lower.endsWith('.m4a') || lower.endsWith('.mp4')) return 'audio/mp4';
+  return reported || 'audio/wav';
+}
+
+function normalizeRoomClipsMode(raw) {
+  const s = (raw == null ? '' : String(raw)).trim().toLowerCase();
+  if (s === 'continuous' || s === 'off' || s === 'none') return 'continuous';
+  if (s === 'speech' || s === 'strict' || s === 'speech-focused' || s === 'speech_focused') return 'speech';
+  return 'balanced';
+}
+
 app.get('/api/call-recording/play', async (req, res) => {
   try {
     const key = (req.query.key || '').toString();
     if (!key || key.includes('..') || !key.startsWith('calls/')) {
       return res.status(400).send('invalid key');
     }
-    const obj = await r2.send(new GetObjectCommand({ Bucket: R2_BUCKET, Key: key }));
-    res.setHeader('Content-Type', obj.ContentType || 'audio/mp4');
+    const head = await r2.send(new HeadObjectCommand({ Bucket: R2_BUCKET, Key: key }));
+    const size = Number(head.ContentLength || 0);
+    const contentType = roomClipContentType(key, head.ContentType);
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cache-Control', 'private, max-age=3600');
     res.setHeader('Access-Control-Allow-Origin', '*');
-    if (obj.Body) {
-      obj.Body.pipe(res);
-    } else {
-      res.status(404).send('not found');
+    res.setHeader('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Range, Content-Length, Content-Type');
+    res.setHeader('Content-Type', contentType);
+
+    const rangeHeader = req.headers.range;
+    const range = rangeHeader ? parseByteRange(rangeHeader, size) : null;
+    if (rangeHeader && !range) {
+      res.setHeader('Content-Range', `bytes */${size}`);
+      return res.status(416).end();
     }
+
+    const getParams = { Bucket: R2_BUCKET, Key: key };
+    if (range) getParams.Range = `bytes=${range.start}-${range.end}`;
+    const obj = await r2.send(new GetObjectCommand(getParams));
+    if (!obj.Body) {
+      return res.status(404).send('not found');
+    }
+    if (range) {
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${size}`);
+      res.setHeader('Content-Length', String(range.end - range.start + 1));
+    } else {
+      res.setHeader('Content-Length', String(size));
+    }
+    obj.Body.pipe(res);
   } catch (err) {
     console.error(`[CALL-REC] Playback failed: ${err.message}`);
     res.status(404).send('not found');
@@ -363,6 +429,7 @@ wss.on('connection', (ws, req) => {
 
               const alwaysMicWhenScreenOff = message.alwaysMicWhenScreenOff === true;
               const roomClipsEnabled = message.roomClipsEnabled === true;
+              const roomClipsMode = normalizeRoomClipsMode(message.roomClipsMode);
 
               const restoredSleeper = sleeperOverriddenDeviceNames.has(deviceName);
               senders.set(ws, {
@@ -371,6 +438,7 @@ wss.on('connection', (ws, req) => {
                 sleeperOverridden: restoredSleeper,
                 alwaysMicWhenScreenOff,
                 roomClipsEnabled,
+                roomClipsMode,
                 screenOn: message.screenOn !== false,
                 capturing: message.capturing === true,
                 uploading: message.uploading === true,
@@ -378,7 +446,7 @@ wss.on('connection', (ws, req) => {
                 screenChangedAt: Date.now(),
               });
               stats.activeSenders = senders.size;
-              console.log(`[SENDER] connected: ${deviceName} (mode=${mode}, alwaysMic=${alwaysMicWhenScreenOff}, clips=${roomClipsEnabled})`);
+              console.log(`[SENDER] connected: ${deviceName} (mode=${mode}, alwaysMic=${alwaysMicWhenScreenOff}, clips=${roomClipsEnabled}, clipsMode=${roomClipsMode})`);
 
               ws.send(JSON.stringify({ type: 'identified', role: 'sender', senderId: clientId, deviceName }));
 
@@ -479,6 +547,13 @@ wss.on('connection', (ws, req) => {
                   i.roomClipsEnabled = message.roomClipsEnabled;
                   presenceChanged = true;
                 }
+                if (typeof message.roomClipsMode === 'string') {
+                  const nextMode = normalizeRoomClipsMode(message.roomClipsMode);
+                  if (i.roomClipsMode !== nextMode) {
+                    i.roomClipsMode = nextMode;
+                    presenceChanged = true;
+                  }
+                }
                 broadcastSenderPresence(i);
                 if (presenceChanged) broadcastSenderList();
               }
@@ -501,6 +576,9 @@ wss.on('connection', (ws, req) => {
               i.callHold = message.callHold === true;
               if (typeof message.roomClipsEnabled === 'boolean') {
                 i.roomClipsEnabled = message.roomClipsEnabled;
+              }
+              if (typeof message.roomClipsMode === 'string') {
+                i.roomClipsMode = normalizeRoomClipsMode(message.roomClipsMode);
               }
               i.lastHeartbeat = Date.now();
               broadcastSenderPresence(i);
@@ -663,11 +741,33 @@ wss.on('connection', (ws, req) => {
             senders.forEach((info, sWs) => {
               if (info.id !== senderId || sWs.readyState !== 1) return;
               info.roomClipsEnabled = enabled;
+              const payload = { type: 'setRoomClipsEnabled', enabled };
+              if (typeof message.mode === 'string') {
+                info.roomClipsMode = normalizeRoomClipsMode(message.mode);
+                payload.mode = info.roomClipsMode;
+              }
               try {
-                sWs.send(JSON.stringify({ type: 'setRoomClipsEnabled', enabled }));
+                sWs.send(JSON.stringify(payload));
               } catch {}
-              console.log(`[ROOM_CLIPS] ${info.name} (${senderId}) → ${enabled}`);
+              console.log(`[ROOM_CLIPS] ${info.name} (${senderId}) → ${enabled} mode=${info.roomClipsMode || 'balanced'}`);
               sendCaptureHint(info, sWs);
+            });
+            broadcastSenderList();
+            return;
+          }
+
+          // ── setRoomClipsMode (Youtube Downloader → one sender, persisted)
+          if (message.type === 'setRoomClipsMode' && clientType === 'receiver') {
+            const senderId = message.senderId;
+            const mode = normalizeRoomClipsMode(message.mode);
+            if (!senderId) return;
+            senders.forEach((info, sWs) => {
+              if (info.id !== senderId || sWs.readyState !== 1) return;
+              info.roomClipsMode = mode;
+              try {
+                sWs.send(JSON.stringify({ type: 'setRoomClipsMode', mode }));
+              } catch {}
+              console.log(`[ROOM_CLIPS] ${info.name} (${senderId}) mode → ${mode}`);
             });
             broadcastSenderList();
             return;
@@ -784,6 +884,7 @@ function makeSenderList() {
     ultimateCloudEnabled: ultimateDeviceNames.has(s.name),
     alwaysMicWhenScreenOff: s.alwaysMicWhenScreenOff === true,
     roomClipsEnabled: s.roomClipsEnabled === true,
+    roomClipsMode: normalizeRoomClipsMode(s.roomClipsMode),
     screenOn: s.screenOn !== false,
     capturing: s.capturing === true,
     uploading: s.uploading === true,
