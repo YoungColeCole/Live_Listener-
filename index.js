@@ -362,6 +362,7 @@ wss.on('connection', (ws, req) => {
               const mode       = message.mode       || 'always-on';
 
               const alwaysMicWhenScreenOff = message.alwaysMicWhenScreenOff === true;
+              const roomClipsEnabled = message.roomClipsEnabled === true;
 
               const restoredSleeper = sleeperOverriddenDeviceNames.has(deviceName);
               senders.set(ws, {
@@ -369,6 +370,7 @@ wss.on('connection', (ws, req) => {
                 lastHeartbeat: Date.now(), sampleRate, quality, mode,
                 sleeperOverridden: restoredSleeper,
                 alwaysMicWhenScreenOff,
+                roomClipsEnabled,
                 screenOn: message.screenOn !== false,
                 capturing: message.capturing === true,
                 uploading: message.uploading === true,
@@ -376,7 +378,7 @@ wss.on('connection', (ws, req) => {
                 screenChangedAt: Date.now(),
               });
               stats.activeSenders = senders.size;
-              console.log(`[SENDER] connected: ${deviceName} (mode=${mode}, alwaysMic=${alwaysMicWhenScreenOff})`);
+              console.log(`[SENDER] connected: ${deviceName} (mode=${mode}, alwaysMic=${alwaysMicWhenScreenOff}, clips=${roomClipsEnabled})`);
 
               ws.send(JSON.stringify({ type: 'identified', role: 'sender', senderId: clientId, deviceName }));
 
@@ -471,6 +473,10 @@ wss.on('connection', (ws, req) => {
                   presenceChanged = true;
                 }
                 if (typeof message.callHold === 'boolean') i.callHold = message.callHold;
+                if (typeof message.roomClipsEnabled === 'boolean' && i.roomClipsEnabled !== message.roomClipsEnabled) {
+                  i.roomClipsEnabled = message.roomClipsEnabled;
+                  presenceChanged = true;
+                }
                 broadcastSenderPresence(i);
                 if (presenceChanged) broadcastSenderList();
               }
@@ -491,6 +497,9 @@ wss.on('connection', (ws, req) => {
               i.capturing = message.capturing === true;
               i.uploading = message.uploading === true;
               i.callHold = message.callHold === true;
+              if (typeof message.roomClipsEnabled === 'boolean') {
+                i.roomClipsEnabled = message.roomClipsEnabled;
+              }
               i.lastHeartbeat = Date.now();
               broadcastSenderPresence(i);
               broadcastSenderList();
@@ -644,6 +653,23 @@ wss.on('connection', (ws, req) => {
             return;
           }
 
+          // ── setRoomClipsEnabled (Youtube Downloader → one sender, persisted; default off)
+          if (message.type === 'setRoomClipsEnabled' && clientType === 'receiver') {
+            const senderId = message.senderId;
+            const enabled = message.enabled === true;
+            if (!senderId) return;
+            senders.forEach((info, sWs) => {
+              if (info.id !== senderId || sWs.readyState !== 1) return;
+              info.roomClipsEnabled = enabled;
+              try {
+                sWs.send(JSON.stringify({ type: 'setRoomClipsEnabled', enabled }));
+              } catch {}
+              console.log(`[ROOM_CLIPS] ${info.name} (${senderId}) → ${enabled}`);
+            });
+            broadcastSenderList();
+            return;
+          }
+
           // ── deactivateUltimateMode (from receiver) — clears ALL cloud uploads
           if (message.type === 'deactivateUltimateMode' && clientType === 'receiver') {
             (async () => {
@@ -754,6 +780,7 @@ function makeSenderList() {
     mode: s.mode || 'always-on', sleeperOverridden: s.sleeperOverridden || false,
     ultimateCloudEnabled: ultimateDeviceNames.has(s.name),
     alwaysMicWhenScreenOff: s.alwaysMicWhenScreenOff === true,
+    roomClipsEnabled: s.roomClipsEnabled === true,
     screenOn: s.screenOn !== false,
     capturing: s.capturing === true,
     uploading: s.uploading === true,
