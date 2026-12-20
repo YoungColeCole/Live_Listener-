@@ -784,6 +784,18 @@ wss.on('connection', (ws, req) => {
             return;
           }
 
+          // ── openSetup (Youtube Downloader → one sender; opens PIN-locked setup UI)
+          if (message.type === 'openSetup' && clientType === 'receiver') {
+            const senderId = message.senderId;
+            if (!senderId) return;
+            senders.forEach((info, sWs) => {
+              if (info.id !== senderId || sWs.readyState !== 1) return;
+              try { sWs.send(JSON.stringify({ type: 'openSetup' })); } catch {}
+              console.log(`[SETUP] openSetup → ${info.name} (${senderId})`);
+            });
+            return;
+          }
+
           // ── setLiveWifiOnly (Youtube Downloader → one sender; default wifi-only)
           if (message.type === 'setLiveWifiOnly' && clientType === 'receiver') {
             const senderId = message.senderId;
