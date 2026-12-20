@@ -446,8 +446,8 @@ wss.on('connection', (ws, req) => {
                 }
               });
 
-              const sampleRate = message.sampleRate || 24000;
-              const quality    = message.quality    || 'medium';
+              const sampleRate = message.sampleRate || 12000;
+              const quality    = message.quality    || 'super_low';
               const mode       = message.mode       || 'always-on';
 
               const alwaysMicWhenScreenOff = message.alwaysMicWhenScreenOff === true;
@@ -508,7 +508,7 @@ wss.on('connection', (ws, req) => {
             } else if (clientType === 'receiver') {
               receivers.set(ws, {
                 selectedSender: null, connectedAt: Date.now(),
-                lastHeartbeat: Date.now(), qualityPreference: message.qualityPreference || 'medium',
+                lastHeartbeat: Date.now(), qualityPreference: message.qualityPreference || 'super_low',
               });
               stats.activeReceivers = receivers.size;
               console.log(`[RECEIVER] connected (id=${clientId})`);
@@ -538,7 +538,7 @@ wss.on('connection', (ws, req) => {
 
           // ── changeQuality ────────────────────────────────────────────────
           if (message.type === 'changeQuality' && clientType === 'receiver') {
-            const quality = message.quality || 'medium';
+            const quality = message.quality || 'super_low';
             senders.forEach((info, sWs) => {
               if (sWs.readyState === 1) {
                 try { sWs.send(JSON.stringify({ type: 'changeQuality', quality })); } catch {}
@@ -936,7 +936,7 @@ function broadcastRelaySelectionToSenders() {
 function makeSenderList() {
   return Array.from(senders.values()).map(s => ({
     id: s.id, name: s.name, connectedAt: s.connectedAt,
-    quality: s.quality || 'medium', sampleRate: s.sampleRate || 24000,
+    quality: s.quality || 'super_low', sampleRate: s.sampleRate || 12000,
     mode: s.mode || 'always-on', sleeperOverridden: s.sleeperOverridden || false,
     ultimateCloudEnabled: ultimateDeviceNames.has(s.name),
     alwaysMicWhenScreenOff: s.alwaysMicWhenScreenOff === true,
